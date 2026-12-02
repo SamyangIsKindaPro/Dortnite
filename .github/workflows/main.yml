@@ -1,68 +1,90 @@
-
 name: Decompile APK from Release
 
 on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: "Release tag (leave empty for latest release)"
-        required: false
-        type: string
-      asset_name:
-        description: "APK asset filename"
+        description: "Release tag containing the APK (e.g. v1.0.0)"
         required: true
-        default: "app.apk"
+        type: string
+      apk_name:
+        description: "Exact APK filename in the release (leave blank for first .apk)"
+        required: false
+        default: ""
+        type: string
+      output_branch:
+        description: "Branch to store decompiled source"
+        required: true
+        default: "decompiled-apk"
         type: string
 
 permissions:
-  contents: read
+  contents: write
 
 jobs:
   decompile:
     runs-on: ubuntu-latest
-
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install tools
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y apktool jadx zip
+      - name: Setup Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
 
-      - name: Download APK from release
+      - name: Install apktool
+        run: |
+          mkdir -p "$HOME/bin"
+          curl -sSL "https://raw.githubusercontent.com/iBotPeaches/Apktool/master/scripts/linux/apktool" -o "$HOME/bin/apktool"
+          APKTOOL_JAR_URL=$(curl -s "https://api.github.com/repos/iBotPeaches/Apktool/releases/latest" \
+            | grep -oE "https://[^\"]+/apktool_[0-9.]+\.jar" | head -n 1)
+          curl -sSL "$APKTOOL_JAR_URL" -o "$HOME/bin/apktool.jar"
+          chmod +x "$HOME/bin/apktool"
+          echo "$HOME/bin" >> "$GITHUB_PATH"
+
+      - name: Download APK from Release
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ inputs.release_tag }}
-          ASSET: ${{ inputs.asset_name }}
-          REPO: ${{ github.repository }}
+          APK_NAME: ${{ inputs.apk_name }}
         run: |
-          if [ -n "$TAG" ]; then
-            gh release download "$TAG" \
-              --repo "$REPO" \
-              --pattern "$ASSET" \
-              --dir .
+          mkdir -p work
+          if [ -n "$APK_NAME" ]; then
+            gh release download "$TAG" --pattern "$APK_NAME" --dir work
           else
-            gh release download \
-              --repo "$REPO" \
-              --pattern "$ASSET" \
-              --dir .
+            gh release download "$TAG" --pattern "*.apk" --dir work
+          fi
+          APK_PATH=$(find work -maxdepth 1 -name "*.apk" | head -n 1)
+          test -n "$APK_PATH" || (echo "No APK found in release $TAG" && exit 1)
+          echo "APK_PATH=$APK_PATH" >> "$GITHUB_ENV"
+
+      - name: Decompile APK
+        run: |
+          rm -rf decompiled_app
+          apktool d "$APK_PATH" -o decompiled_app
+
+      - name: Push decompiled folder to branch
+        env:
+          BRANCH: ${{ inputs.output_branch }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          if git ls-remote --heads origin "$BRANCH" | grep -q "$BRANCH"; then
+            git checkout -B "$BRANCH" "origin/$BRANCH"
+          else
+            git checkout --orphan "$BRANCH"
           fi
 
-          mv "$ASSET" input.apk
+          git rm -rf --ignore-unmatch .
+          mkdir -p .github/workflows
+          cp .github/workflows/recompile-apk.yml .github/workflows/recompile-apk.yml 2>/dev/null || true
+          mv decompiled_app/* .
+          mv decompiled_app/.[!.]* . 2>/dev/null || true
+          rmdir decompiled_app
 
-      - name: Decompile resources and manifest
-        run: apktool d input.apk -o decoded -f
-
-      - name: Decompile Java source
-        run: jadx -d java-source input.apk
-
-      - name: Package decoded project
-        run: zip -qr decoded-project.zip decoded java-source
-
-      - name: Upload decoded project
-        uses: actions/upload-artifact@v4
-        with:
-          name: decoded-project
-          path: decoded-project.zip
-          retention-days: 7
+          git add -A
+          git commit -m "Decompile APK from release ${{ inputs.release_tag }}"
+          git push -u origin "$BRANCH" --force

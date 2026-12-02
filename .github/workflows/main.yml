@@ -1,4 +1,4 @@
-name: Decompile APK from Release
+name: Decompile APK (apktool + JADX)
 
 on:
   workflow_dispatch:
@@ -29,14 +29,23 @@ jobs:
           distribution: temurin
           java-version: "17"
 
-      - name: Install apktool
+      - name: Install apktool and JADX
         run: |
-          mkdir -p "$HOME/bin"
+          mkdir -p "$HOME/bin" jadx_tool
+
           curl -sSL "https://raw.githubusercontent.com/iBotPeaches/Apktool/master/scripts/linux/apktool" -o "$HOME/bin/apktool"
           APKTOOL_JAR_URL=$(curl -s "https://api.github.com/repos/iBotPeaches/Apktool/releases/latest" \
             | grep -oE "https://[^\"]+/apktool_[0-9.]+\.jar" | head -n 1)
           curl -sSL "$APKTOOL_JAR_URL" -o "$HOME/bin/apktool.jar"
           chmod +x "$HOME/bin/apktool"
+
+          JADX_ZIP_URL=$(curl -s "https://api.github.com/repos/skylot/jadx/releases/latest" \
+            | grep -oE "https://[^\"]+/jadx-[0-9.]+\.zip" | head -n 1)
+          curl -sSL "$JADX_ZIP_URL" -o jadx.zip
+          unzip -q jadx.zip -d jadx_tool
+          chmod +x jadx_tool/bin/jadx
+          ln -sf "$PWD/jadx_tool/bin/jadx" "$HOME/bin/jadx"
+
           echo "$HOME/bin" >> "$GITHUB_PATH"
 
       - name: Download APK from Release
@@ -55,13 +64,18 @@ jobs:
           test -n "$APK_PATH" || (echo "No APK found in release $TAG" && exit 1)
           echo "APK_PATH=$APK_PATH" >> "$GITHUB_ENV"
 
-      - name: Decompile and zip output
+      - name: Decompile with apktool and JADX
         run: |
           apktool d "$APK_PATH" -o decompiled_app
-          rm -rf work
-          zip -rq decompiled-apk.zip decompiled_app
+          jadx -d jadx_src --no-res "$APK_PATH" || true
+          rm -rf work jadx.zip jadx_tool
 
-      - name: Upload decompiled APK artifact
+          mkdir -p bundle
+          mv decompiled_app bundle/apktool_buildable
+          [ -d jadx_src ] && mv jadx_src bundle/readable_java_jadx || true
+          zip -rq decompiled-apk.zip bundle
+
+      - name: Upload decompiled bundle artifact
         uses: actions/upload-artifact@v4
         with:
           name: decompiled-apk
